@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -183,5 +185,62 @@ func TestRefresh(tt *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, secrets.Items, ti.expectedSecrets)
 		})
+	}
+}
+
+func TestSecretsControllerRunDoesNotBlock(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	client := fake.NewSimpleClientset()
+	controller := NewSecretsController(
+		client,
+		v1.NamespaceAll,
+		50*time.Millisecond,
+		time.Second,
+		&mockCredsGetter{
+			creds: &Credentials{
+				AccessKeyID:     "access_key_id",
+				SecretAccessKey: "secret_access_key",
+				SessionToken:    "session_token",
+				Expiration:      time.Now().Add(time.Hour),
+			},
+		},
+	)
+	controller.roleStore.Add("role1", "default", "pod1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		controller.run(ctx, addr)
+		close(done)
+	}()
+
+	require.Eventually(t, func() bool {
+		secrets, listErr := client.CoreV1().Secrets("default").List(context.Background(), metav1.ListOptions{})
+		return listErr == nil && len(secrets.Items) == 1
+	}, 2*time.Second, 25*time.Millisecond)
+
+	var statusCode int
+	require.Eventually(t, func() bool {
+		resp, getErr := http.Get("http://" + addr + "/healthz")
+		if getErr != nil {
+			return false
+		}
+		statusCode = resp.StatusCode
+		resp.Body.Close()
+		return true
+	}, 2*time.Second, 25*time.Millisecond)
+	require.Equal(t, http.StatusOK, statusCode)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SecretsController.run did not stop after context cancellation")
 	}
 }

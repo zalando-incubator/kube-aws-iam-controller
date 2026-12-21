@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	fakeKube "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/record"
 )
 
 func TestIsOwnedReference(t *testing.T) {
@@ -171,4 +172,62 @@ func TestRefreshAWSIAMRole(tt *testing.T) {
 			require.Len(t, secrets.Items, len(tc.expectedSecrets))
 		})
 	}
+}
+
+func TestRefreshAWSIAMRoleRecreatedSameName(t *testing.T) {
+	role := av1.AWSIAMRole{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "zalando.org/v1",
+			Kind:       "AWSIAMRole",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "recreated",
+			Namespace:  "default",
+			UID:        types.UID("new-uid"),
+			Generation: 2,
+		},
+		Spec: av1.AWSIAMRoleSpec{
+			RoleReference: "arn",
+		},
+	}
+	orphan := v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "recreated",
+			Namespace: "default",
+			Labels:    awsIAMRoleOwnerLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "zalando.org/v1",
+					Kind:       "AWSIAMRole",
+					Name:       "recreated",
+					UID:        types.UID("old-uid"),
+				},
+			},
+		},
+		Data: map[string][]byte{
+			awsIAMRoleGenerationKey: []byte("1"),
+			expireKey:               []byte(time.Now().UTC().Add(time.Hour).Format(time.RFC3339)),
+		},
+	}
+
+	awsKubeClient := fakeAWS.NewSimpleClientset(&role)
+	kubeClient := fakeKube.NewSimpleClientset(&orphan)
+	client := clientset.NewClientset(kubeClient, awsKubeClient)
+
+	controller := NewAWSIAMRoleController(client, 0, 15*time.Minute, &mockCredsGetter{
+		creds: &Credentials{
+			RoleARN:    "arn",
+			Expiration: time.Now().UTC().Add(time.Hour),
+		},
+	}, "default")
+	controller.recorder = record.NewFakeRecorder(10)
+
+	err := controller.refresh(context.Background())
+	require.NoError(t, err)
+
+	got, err := client.CoreV1().Secrets("default").Get(context.Background(), "recreated", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, got.OwnerReferences, 1)
+	require.Equal(t, types.UID("new-uid"), got.OwnerReferences[0].UID)
+	require.Equal(t, []byte("2"), got.Data[awsIAMRoleGenerationKey])
 }

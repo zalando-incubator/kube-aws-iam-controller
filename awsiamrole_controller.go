@@ -140,6 +140,7 @@ func (c *AWSIAMRoleController) refresh(ctx context.Context) error {
 		awsIAMRole, ok := awsIAMRolesMap[secret.Namespace+"/"+secret.Name]
 		if !ok || !isOwnedReference(awsIAMRole.TypeMeta, awsIAMRole.ObjectMeta, secret.ObjectMeta) {
 			orphanSecrets = append(orphanSecrets, secret)
+			delete(secretsMap, secret.Namespace+"/"+secret.Name)
 			continue
 		}
 

@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,5 +187,108 @@ func TestRefresh(tt *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, secrets.Items, ti.expectedSecrets)
 		})
+	}
+}
+
+type countingCredsGetter struct {
+	calls atomic.Int64
+	creds *Credentials
+}
+
+func (g *countingCredsGetter) Get(ctx context.Context, role string, sessionDuration time.Duration) (*Credentials, error) {
+	g.calls.Add(1)
+	return g.creds, nil
+}
+
+func TestSecretsControllerRunDoesNotBlock(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	getter := &countingCredsGetter{
+		creds: &Credentials{
+			AccessKeyID:     "access_key_id",
+			SecretAccessKey: "secret_access_key",
+			SessionToken:    "session_token",
+			Expiration:      time.Now().Add(time.Minute),
+		},
+	}
+	client := fake.NewSimpleClientset()
+	controller := NewSecretsController(
+		client,
+		v1.NamespaceAll,
+		50*time.Millisecond,
+		time.Hour,
+		getter,
+	)
+	controller.roleStore.Add("role1", "default", "pod1")
+
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var startOnce sync.Once
+	controller.healthReporter.AddLivenessCheck("blocking", func() error {
+		startOnce.Do(func() { close(probeStarted) })
+		<-releaseProbe
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		controller.run(ctx, addr)
+		close(done)
+	}()
+
+	// Trigger a /healthz request that blocks inside the liveness check.
+	healthResult := make(chan int, 1)
+	healthErr := make(chan error, 1)
+	go func() {
+		var lastErr error
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, getErr := http.Get("http://" + addr + "/healthz")
+			if getErr == nil {
+				resp.Body.Close()
+				healthResult <- resp.StatusCode
+				return
+			}
+			lastErr = getErr
+			time.Sleep(10 * time.Millisecond)
+		}
+		healthErr <- lastErr
+	}()
+
+	select {
+	case <-probeStarted:
+	case err := <-healthErr:
+		t.Fatalf("/healthz request never reached server: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for /healthz probe to block")
+	}
+
+	// Prove the refresh loop keeps running while /healthz is blocked.
+	callsWhileBlocked := getter.calls.Load()
+	require.Eventually(t, func() bool {
+		return getter.calls.Load() > callsWhileBlocked
+	}, 2*time.Second, 25*time.Millisecond)
+
+	close(releaseProbe)
+	select {
+	case statusCode := <-healthResult:
+		require.Equal(t, http.StatusOK, statusCode)
+	case err := <-healthErr:
+		t.Fatalf("/healthz request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for /healthz response after unblock")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SecretsController.run did not stop after context cancellation")
 	}
 }

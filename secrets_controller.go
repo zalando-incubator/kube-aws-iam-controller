@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/heptiolabs/healthcheck"
@@ -116,29 +118,52 @@ func (c *SecretsController) getCreds(ctx context.Context, role string) (map[stri
 // Run runs the secret controller loop. This will refresh secrets with AWS IAM
 // roles.
 func (c *SecretsController) Run(ctx context.Context) {
+	c.run(ctx, healthEndpointAddress)
+}
+
+func (c *SecretsController) run(ctx context.Context, healthAddr string) {
 	// Defining the liveness check
-	var nextRefresh time.Time
+	var nextRefresh atomic.Pointer[time.Time]
+	initial := time.Now().Add(-c.interval)
+	nextRefresh.Store(&initial)
 
 	// If the controller hasn't refreshed credentials in a while, fail liveness
 	c.healthReporter.AddLivenessCheck("nextRefresh", func() error {
-		if time.Since(nextRefresh) > 5*c.interval {
+		if last := nextRefresh.Load(); last != nil && time.Since(*last) > 5*c.interval {
 			return fmt.Errorf("nextRefresh too old")
 		}
 		return nil
 	})
 
-	nextRefresh = time.Now().Add(-c.interval)
+	// Add the liveness endpoint at /healthz on a dedicated mux
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", c.healthReporter.LiveEndpoint)
+	srv := &http.Server{
+		Addr:    healthAddr,
+		Handler: mux,
+	}
 
-	// Add the liveness endpoint at /healthz
-	http.HandleFunc("/healthz", c.healthReporter.LiveEndpoint)
-
-	// Start the HTTP server
-	http.ListenAndServe(healthEndpointAddress, nil)
+	// Start the HTTP server without blocking the refresh loop
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Errorf("Health server error: %v", err)
+		}
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Errorf("Failed to shut down health server: %v", err)
+		}
+	}()
 
 	for {
+		wait := time.Until(*nextRefresh.Load())
+
 		select {
-		case <-time.After(time.Until(nextRefresh)):
-			nextRefresh = time.Now().Add(c.interval)
+		case <-time.After(wait):
+			next := time.Now().Add(c.interval)
+			nextRefresh.Store(&next)
 			err := c.refresh(ctx)
 			if err != nil {
 				log.Error(err)

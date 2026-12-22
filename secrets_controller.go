@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heptiolabs/healthcheck"
@@ -123,15 +123,13 @@ func (c *SecretsController) Run(ctx context.Context) {
 
 func (c *SecretsController) run(ctx context.Context, healthAddr string) {
 	// Defining the liveness check
-	var nextRefreshMu sync.Mutex
-	nextRefresh := time.Now().Add(-c.interval)
+	var nextRefresh atomic.Pointer[time.Time]
+	initial := time.Now().Add(-c.interval)
+	nextRefresh.Store(&initial)
 
 	// If the controller hasn't refreshed credentials in a while, fail liveness
 	c.healthReporter.AddLivenessCheck("nextRefresh", func() error {
-		nextRefreshMu.Lock()
-		last := nextRefresh
-		nextRefreshMu.Unlock()
-		if time.Since(last) > 5*c.interval {
+		if last := nextRefresh.Load(); last != nil && time.Since(*last) > 5*c.interval {
 			return fmt.Errorf("nextRefresh too old")
 		}
 		return nil
@@ -160,15 +158,12 @@ func (c *SecretsController) run(ctx context.Context, healthAddr string) {
 	}()
 
 	for {
-		nextRefreshMu.Lock()
-		wait := time.Until(nextRefresh)
-		nextRefreshMu.Unlock()
+		wait := time.Until(*nextRefresh.Load())
 
 		select {
 		case <-time.After(wait):
-			nextRefreshMu.Lock()
-			nextRefresh = time.Now().Add(c.interval)
-			nextRefreshMu.Unlock()
+			next := time.Now().Add(c.interval)
+			nextRefresh.Store(&next)
 			err := c.refresh(ctx)
 			if err != nil {
 				log.Error(err)
